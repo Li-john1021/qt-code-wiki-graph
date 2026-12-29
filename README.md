@@ -106,7 +106,9 @@ python tools/verify_moc.py --repo /path/to/qt-project --build /path/to/build
 ```
 
 - 无 moc 文件 → 跳过，不阻塞
+- 发现 moc 文件但命中 0 个类 → 报 `moc_zero_matched` 并退出码 1（防止命名空间/解析异常出现假绿灯）
 - 差集非空 → 打印 `moc_only_*` / `scan_only_*` 并退出码 1
+- 支持 C++ `namespace`（`qt_meta_data_ns__Class`）、单文件多 `Q_OBJECT` 类与 >31 字符长方法名（直接解 `qt_meta_stringdata` 原串防注释截断）
 - 比对键为 **方法名**（跨 Qt 版本签名格式不稳）；重载同名视为一条
 - 不替代 `slots:` 声明扫描：invokeMethod / 直接调用的槽不会出现在 connect 里，仍以声明为准
 - 与源码扫描互补：类内 inline / 多行声明漏收时，moc 对账常能机械抓到（见「已知限制」）
@@ -130,7 +132,7 @@ examples/demo-qt-app/           端到端 demo（4 个 Q_OBJECT 类 + .ui + PMF/
 
 ## 适用边界
 
-- ✅ C++ / Qt Widgets 工程（.pro 工程、PMF 语法 connect、uic 控件树）
+- ✅ C++ / Qt Widgets 工程（**CMake & `.pro` 均支持**：无 `.pro` 时自动递归发现源码树 `*.ui`；支持 C++ `namespace`、`final` 类、K&R 同行大括号、PMF 语法 `connect`、`uic` 控件树）
 - ✅ 源码可分布在子目录（递归扫描）
 - 默认排除：`build`/`Temp`/`thirdparty`/`vendor`/`tests`/`test`/`examples`/`docs`/`scripts` 等，以及 Windows 保留名（`nul`/`con`/`aux`…）
 - 产品代码若在默认排除树内，用配置 `allow_dirs: ["examples"]` 收回；额外排除用 `exclude_dirs` 或 `--exclude-dir`

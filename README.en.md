@@ -100,7 +100,9 @@ python tools/verify_moc.py --repo /path/to/qt-project --build /path/to/build
 ```
 
 - No moc files → skip (non-blocking)
+- Moc files exist but 0 classes matched → fail with `moc_zero_matched` (prevents false-green passes on namespace/parser mismatches)
 - Non-empty set difference → print `moc_only_*` / `scan_only_*`, exit 1
+- Handles C++ `namespace` (`qt_meta_data_ns__Class`), multiple `Q_OBJECT` classes per header, and >31-char method names (reads `qt_meta_stringdata` directly instead of truncated comments)
 - Compare by **method name** (signatures differ across Qt versions); overloads collapse to one name
 - Does **not** replace `slots:` declaration scanning (invokeMethod / direct calls never appear in `connect`)
 - Complements source scan: missed inline / multi-line declarations are often caught by this oracle
@@ -124,7 +126,7 @@ examples/demo-qt-app/         End-to-end demo (4 Q_OBJECT classes, .ui, PMF/lamb
 
 ## Scope
 
-- ✅ C++ / Qt Widgets (`.pro`, PMF `connect`, uic widget trees)
+- ✅ C++ / Qt Widgets (**CMake & `.pro`**: auto-discovers tracked `*.ui` files when no `.pro` exists; supports C++ `namespace`, `final` classes, same-line `{`, PMF `connect`, `uic` widget trees)
 - ✅ Sources in subdirectories (recursive scan)
 - Default excludes: `build`/`Temp`/`thirdparty`/`vendor`/`tests`/`test`/`examples`/`docs`/`scripts`, plus Windows reserved names (`nul`/`con`/`aux`…)
 - If product code lives under a default-excluded tree, re-include via `allow_dirs: ["examples"]`; extra excludes via `exclude_dirs` / `--exclude-dir`

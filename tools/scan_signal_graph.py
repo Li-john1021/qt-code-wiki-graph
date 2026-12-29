@@ -149,14 +149,35 @@ def list_root_sources(include_untracked=False):
     return cpps, heads
 
 
+def list_ui_files(tracked=None):
+    """无 .pro 时的 CMake/通用回退：递归收集 .ui（遵循 EXCLUDE_DIRS 与 git tracked 基线）。"""
+    uis = []
+    for root, dirs, files in os.walk(REPO):
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if not (is_windows_reserved(d) or _is_excluded_dir(d, EXCLUDE_DIRS) or d.startswith('.'))
+        ]
+        for name in sorted(files):
+            if not name.endswith('.ui') or is_windows_reserved(name):
+                continue
+            p = os.path.join(root, name)
+            rel = safe_relpath(p, REPO)
+            if rel is None:
+                continue
+            if tracked is not None and rel not in tracked:
+                continue
+            uis.append(rel.replace('\\', '/'))
+    return uis
+
+
 # ---------------------------------------------------------------- .h 类解析
 
 ACCESS_RE = re.compile(r'^\s*(public|protected|private)\s+(slots|signals)\s*:\s*(.*)$')
 PLAIN_ACCESS_RE = re.compile(r'^\s*(public|protected|private|signals)\s*:\s*$')
-CLASS_RE = re.compile(r'^\s*class\s+([A-Za-z_]\w*)\s*(?::\s*(.+))?\s*\{?\s*$')
+CLASS_RE = re.compile(r'^\s*class\s+([A-Za-z_]\w*)(?:\s+final)?\s*(?::\s*(.+))?\s*\{?\s*$')
 DECL_FUNC_RE = re.compile(
     r'^\s*(?:virtual\s+|static\s+|explicit\s+|inline\s+)*'
-    r'([A-Za-z_][\w:<>,\s\*&]*)\s+~?([A-Za-z_]\w*)\s*\(([^;{)]*)\)\s*'
+    r'([A-Za-z_][\w:<>,\s\*&]*)\s+~?([A-Za-z_]\w*)\s*\(([^;{]*)\)\s*'
     r'(?:const\s*)?(?:override\s*)?(?:=\s*0\s*)?;\s*(?://.*)?$')
 DECL_MEMBER_RE = re.compile(
     r'^\s*([A-Za-z_][\w:]*(?:<[^>]*>)?(?:\s*\*)*)\s+\*?([A-Za-z_]\w*)\s*(?:=\s*[^;]+)?;\s*(?://.*)?$')
@@ -173,7 +194,10 @@ def parse_header(text, relpath):
     depth = 0              # 类体相对深度（0=类直属层）
     class_open = False
 
+    skip_until = -1
     for i, raw in enumerate(lines):
+        if i <= skip_until:
+            continue
         line = raw.rstrip()
         stripped = line.strip()
         if not stripped or stripped.startswith('//') or stripped.startswith('/*') \
@@ -181,12 +205,16 @@ def parse_header(text, relpath):
             continue
 
         if cur is None:
+            if stripped.endswith(';'):
+                continue    # 跳过前向声明（如 class QCloseEvent;），避免吞掉后续真类定义
             m = CLASS_RE.match(line)
             if m:
-                cur = {'name': m.group(1), 'bases': (m.group(2) or '').strip(),
+                bases = (m.group(2) or '').rstrip('{').strip()
+                cur = {'name': m.group(1), 'bases': bases,
                        'line': i + 1, 'header': relpath, 'qobject': False,
                        'signals': [], 'slots': [], 'functions': [], 'members': []}
-                region, depth, class_open = None, 0, False
+                region, depth = None, 0
+                class_open = ('{' in stripped)
             continue
 
         if not class_open:
@@ -230,11 +258,11 @@ def parse_header(text, relpath):
             if '~' + cur['name'] in stripped and '(' in stripped:
                 depth += delta          # 析构声明/定义
                 continue
-            # 多行声明累积：括号未配平则吸收后续行（review CP3 修复）
+            # 多行声明累积：按括号深度配平（支持默认参数含函数调用如 quiet_NaN()），并跳过已吸收行防 depth 重复累加
             seg = stripped
             seg_delta = delta
             j = i
-            while '(' in seg and ')' not in seg and j + 1 < len(lines) and (j - i) < 8:
+            while '(' in seg and seg.count('(') > seg.count(')') and j + 1 < len(lines) and (j - i) < 12:
                 j += 1
                 nxt = lines[j].strip()
                 if not nxt or nxt.startswith(('//', '/*', '*', '#', 'public', 'private', 'protected', 'signals')):
@@ -245,7 +273,7 @@ def parse_header(text, relpath):
             if item:
                 _attach(cur, region, item)
             delta = seg_delta
-            i_is = j    # noqa: F841（主循环 i 由 for 控制，吸收行在下次迭代被跳过判定：无副作用，因它们已并入 seg）
+            skip_until = j
         depth += delta
     if cur is not None and class_open:
         classes.append(cur)
@@ -339,10 +367,10 @@ def _comment_above(lines, idx, max_up=6):
 
 # ---------------------------------------------------------------- connect 解析
 
-PMF_RE = re.compile(r'&([A-Za-z_]\w*)::([A-Za-z_~]\w*)')
-OVERLOAD_RE = re.compile(r'QOverload<[^>]*>::of\(\s*&([A-Za-z_]\w*)::([A-Za-z_~]\w*)')
+PMF_RE = re.compile(r'&(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)::([A-Za-z_~]\w*)')
+OVERLOAD_RE = re.compile(r'QOverload<[^>]*>::of\(\s*&(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)::([A-Za-z_~]\w*)')
 SIGNAL_MACRO_RE = re.compile(r'(?:SIGNAL|SLOT)\(\s*"([^"]+)"')
-UI_PTR_RE = re.compile(r'^ui\s*->\s*([A-Za-z_]\w*)$')
+UI_PTR_RE = re.compile(r'^(?:m_ui|ui_?|m_pUi)\s*->\s*([A-Za-z_]\w*)$')
 
 
 def is_lambda(arg):
@@ -495,7 +523,8 @@ def build(cpps, heads, check_only=False, include_untracked=False):
         for c in hclasses:
             all_classes[c['name']] = c
             class_members[c['name']] = {
-                m['name']: m['type'].replace('*', '').strip() for m in c['members']
+                m['name']: m['type'].replace('*', '').split('::')[-1].strip()
+                for m in c['members']
             }
             for s in c['signals'] + c['slots']:
                 if s['name'].startswith('on_'):
@@ -505,7 +534,12 @@ def build(cpps, heads, check_only=False, include_untracked=False):
 
     # ---- .ui：控件树（数据源 c）+ Designer 连接（数据源 d）
     pro = (CFG.pro if CFG and CFG.pro else '') or ''
-    forms = parse_pro_forms(pro) if pro and os.path.exists(pro) else []
+    if pro and os.path.exists(pro):
+        forms = parse_pro_forms(pro)
+    else:
+        forms = list_ui_files(tracked=tracked)
+        if forms:
+            print(f'[scan] CMake/无 .pro 自动发现 .ui 文件: {len(forms)}')
     ui_widget_names = {}    # 设计类名（Ui::X 对应宿主类近似） -> {objectName: desc}
     ui_widgets = []
     designer_edges = []
@@ -666,7 +700,7 @@ def main():
     if CFG.pro:
         print(f'[scan] repo={REPO} pro={os.path.relpath(CFG.pro, REPO) if CFG.pro.startswith(REPO) else CFG.pro}')
     else:
-        print(f'[scan] repo={REPO} pro=(未发现 .pro，跳过 ui 解析)')
+        print(f'[scan] repo={REPO} pro=(无 .pro，启用 CMake/源码树自动扫 .ui)')
 
     cpps, heads = list_root_sources(include_untracked=ns.include_untracked)
     data = build(cpps, heads, include_untracked=ns.include_untracked)
