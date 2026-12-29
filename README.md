@@ -81,7 +81,7 @@ CLI 参数优先于配置文件；详见 `python tools/scan_signal_graph.py -h`�
 常用参数：
 
 ```
---repo PATH            目标工程根（默认 tools/ 的上一级）
+--repo PATH            目标工程根（默认从 tools/ 向上查找含 .git 的仓库根，最多 5 层；找不到则取 tools/ 的上一级）
 --out-root PATH        vault 输出根（默认 <repo>/code_wiki）
 --pro PATH             .pro 文件（默认自动发现根目录 *.pro）
 --modules PATH         模块映射 JSON
@@ -106,9 +106,10 @@ python tools/verify_moc.py --repo /path/to/qt-project --build /path/to/build
 ```
 
 - 无 moc 文件 → 跳过，不阻塞
-- 发现 moc 文件但命中 0 个类 → 报 `moc_zero_matched` 并退出码 1（防止命名空间/解析异常出现假绿灯）
+- 发现 moc 文件但命中 0 个类 → 报 `moc_zero_matched` 并退出码 1（防止命名空间/解析异常出现假绿灯）；`--class` 只选了没有对应 moc 的类时，只要 moc 能对上图谱中的其他类就不报
 - 差集非空 → 打印 `moc_only_*` / `scan_only_*` 并退出码 1
-- 支持 C++ `namespace`（`qt_meta_data_ns__Class`）、单文件多 `Q_OBJECT` 类与 >31 字符长方法名（直接解 `qt_meta_stringdata` 原串防注释截断）
+- 支持 C++ `namespace`（`qt_meta_data_ns__Class`）、单文件多 `Q_OBJECT` 类与 >31 字符长方法名（直接解 `qt_meta_stringdata` 原串防注释截断）；不同 namespace 下的同名类（如 `a::View` / `b::View`）不会被合并
+- **目前仅支持 Qt5 `moc` 产物**：Qt6 `moc` 使用 mangled 符号名与 `QtMocHelpers::stringData`，尚不支持（计划中），会以 `moc_zero_matched` 失败而不是假通过
 - 比对键为 **方法名**（跨 Qt 版本签名格式不稳）；重载同名视为一条
 - 不替代 `slots:` 声明扫描：invokeMethod / 直接调用的槽不会出现在 connect 里，仍以声明为准
 - 与源码扫描互补：类内 inline / 多行声明漏收时，moc 对账常能机械抓到（见「已知限制」）

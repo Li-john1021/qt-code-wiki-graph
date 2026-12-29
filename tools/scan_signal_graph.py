@@ -174,6 +174,8 @@ def list_ui_files(tracked=None):
 
 ACCESS_RE = re.compile(r'^\s*(public|protected|private)\s+(slots|signals)\s*:\s*(.*)$')
 PLAIN_ACCESS_RE = re.compile(r'^\s*(public|protected|private|signals)\s*:\s*$')
+# 续行扫描遇到访问标签（含同行声明的 `public slots: void x();`）即停，不吞掉标签行
+ACCESS_LABEL_RE = re.compile(r'^\s*(?:(?:public|protected|private)\s+)?(?:slots|signals)\s*:|^\s*(?:public|protected|private)\s*:')
 CLASS_RE = re.compile(r'^\s*class\s+([A-Za-z_]\w*)(?:\s+final)?\s*(?::\s*(.+))?\s*\{?\s*$')
 DECL_FUNC_RE = re.compile(
     r'^\s*(?:virtual\s+|static\s+|explicit\s+|inline\s+)*'
@@ -182,6 +184,56 @@ DECL_FUNC_RE = re.compile(
 DECL_MEMBER_RE = re.compile(
     r'^\s*([A-Za-z_][\w:]*(?:<[^>]*>)?(?:\s*\*)*)\s+\*?([A-Za-z_]\w*)\s*(?:=\s*[^;]+)?;\s*(?://.*)?$')
 QOBJECT_RE = re.compile(r'Q_OBJECT')
+
+
+def _strip_comments(s):
+    """去掉行内 // 与 /* */ 注释（仅用于判断前向声明 / 类体起始，不改原行）。"""
+    s = re.sub(r'/\*.*?\*/', '', s)
+    return s.split('//', 1)[0].strip()
+
+
+def _is_forward_decl(stripped):
+    """前向声明：去掉注释后以 ; 结尾，且 ; 之前没有 { 。
+    `class A : public QObject { Q_OBJECT };` 是单行类定义，不是前向声明。"""
+    code = _strip_comments(stripped)
+    return code.endswith(';') and '{' not in code
+
+
+def _scan_class_tail(cur, tail):
+    """处理类体 `{` 之后同一行的内容（如 `{ Q_OBJECT };`）。返回该类是否在本行闭合。"""
+    if QOBJECT_RE.search(tail):
+        cur['qobject'] = True
+    body = tail
+    closed = '}' in body
+    if closed:
+        body = body.split('}', 1)[0]
+    # 同一行内的 signals:/slots: 声明：按 ; 切分，跟踪最近的访问标签
+    region = None
+    for part in body.split(';'):
+        part = part.strip()
+        if part.startswith('Q_OBJECT'):
+            part = part[len('Q_OBJECT'):].strip()
+        if not part:
+            continue
+        m = re.match(r'^(?:(public|protected|private)\s+)?(slots|signals)\s*:\s*(.*)$', part)
+        if not m:
+            m2 = re.match(r'^(public|protected|private)\s*:\s*(.*)$', part)
+            if m2:
+                region = 'plain:' + m2.group(1)
+                part = m2.group(2).strip()
+                if not part:
+                    continue
+            elif region is None:
+                continue
+        else:
+            region = m.group(2)
+            part = m.group(3).strip()
+            if not part:
+                continue
+        item = _parse_decl(part + ';', cur['line'] - 1, region)
+        if item:
+            _attach(cur, region, item)
+    return closed
 
 
 def parse_header(text, relpath):
@@ -205,22 +257,30 @@ def parse_header(text, relpath):
             continue
 
         if cur is None:
-            if stripped.endswith(';'):
-                continue    # 跳过前向声明（如 class QCloseEvent;），避免吞掉后续真类定义
+            if _is_forward_decl(stripped):
+                continue    # 跳过前向声明（如 class QCloseEvent; / class Foo : public QObject; // fwd）
             m = CLASS_RE.match(line)
             if m:
-                bases = (m.group(2) or '').rstrip('{').strip()
+                bases = (m.group(2) or '').split('{', 1)[0].strip()
                 cur = {'name': m.group(1), 'bases': bases,
                        'line': i + 1, 'header': relpath, 'qobject': False,
                        'signals': [], 'slots': [], 'functions': [], 'members': []}
                 region, depth = None, 0
-                class_open = ('{' in stripped)
+                code = _strip_comments(stripped)
+                class_open = ('{' in code)
+                if class_open and _scan_class_tail(cur, code.split('{', 1)[1]):
+                    classes.append(cur)     # 单行类定义：`{ ... };` 同一行闭合
+                    cur, region, class_open = None, None, False
             continue
 
         if not class_open:
-            if '{' in stripped:
+            code = _strip_comments(stripped)
+            if '{' in code:
                 class_open = True
                 depth = 0          # 类体起始括号本身不算嵌套层
+                if _scan_class_tail(cur, code.split('{', 1)[1]):
+                    classes.append(cur)
+                    cur, region, class_open = None, None, False
             continue
         if QOBJECT_RE.search(stripped):
             cur['qobject'] = True
@@ -263,10 +323,10 @@ def parse_header(text, relpath):
             seg_delta = delta
             j = i
             while '(' in seg and seg.count('(') > seg.count(')') and j + 1 < len(lines) and (j - i) < 12:
-                j += 1
-                nxt = lines[j].strip()
-                if not nxt or nxt.startswith(('//', '/*', '*', '#', 'public', 'private', 'protected', 'signals')):
+                nxt = lines[j + 1].strip()
+                if not nxt or nxt.startswith(('//', '/*', '*', '#')) or ACCESS_LABEL_RE.match(nxt):
                     break
+                j += 1
                 seg += ' ' + nxt
                 seg_delta += nxt.count('{') - nxt.count('}')
             item = _parse_decl(seg, i, region)
