@@ -61,7 +61,15 @@ def default_tools_dir():
 
 
 def default_repo_root():
-    """tools/ 的上一级（工具与目标仓库同仓时的缺省）。"""
+    """向上查找含 .git 的仓库根（兼容 tools/ 与 tools/qt_code_wiki/ 两种放置方式）。"""
+    cur = os.path.abspath(default_tools_dir())
+    for _ in range(5):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        if os.path.exists(os.path.join(parent, '.git')):
+            return parent
+        cur = parent
     return os.path.dirname(default_tools_dir())
 
 

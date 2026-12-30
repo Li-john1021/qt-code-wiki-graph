@@ -149,18 +149,91 @@ def list_root_sources(include_untracked=False):
     return cpps, heads
 
 
+def list_ui_files(tracked=None):
+    """无 .pro 时的 CMake/通用回退：递归收集 .ui（遵循 EXCLUDE_DIRS 与 git tracked 基线）。"""
+    uis = []
+    for root, dirs, files in os.walk(REPO):
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if not (is_windows_reserved(d) or _is_excluded_dir(d, EXCLUDE_DIRS) or d.startswith('.'))
+        ]
+        for name in sorted(files):
+            if not name.endswith('.ui') or is_windows_reserved(name):
+                continue
+            p = os.path.join(root, name)
+            rel = safe_relpath(p, REPO)
+            if rel is None:
+                continue
+            if tracked is not None and rel not in tracked:
+                continue
+            uis.append(rel.replace('\\', '/'))
+    return uis
+
+
 # ---------------------------------------------------------------- .h 类解析
 
 ACCESS_RE = re.compile(r'^\s*(public|protected|private)\s+(slots|signals)\s*:\s*(.*)$')
 PLAIN_ACCESS_RE = re.compile(r'^\s*(public|protected|private|signals)\s*:\s*$')
-CLASS_RE = re.compile(r'^\s*class\s+([A-Za-z_]\w*)\s*(?::\s*(.+))?\s*\{?\s*$')
+# 续行扫描遇到访问标签（含同行声明的 `public slots: void x();`）即停，不吞掉标签行
+ACCESS_LABEL_RE = re.compile(r'^\s*(?:(?:public|protected|private)\s+)?(?:slots|signals)\s*:|^\s*(?:public|protected|private)\s*:')
+CLASS_RE = re.compile(r'^\s*class\s+([A-Za-z_]\w*)(?:\s+final)?\s*(?::\s*(.+))?\s*\{?\s*$')
 DECL_FUNC_RE = re.compile(
     r'^\s*(?:virtual\s+|static\s+|explicit\s+|inline\s+)*'
-    r'([A-Za-z_][\w:<>,\s\*&]*)\s+~?([A-Za-z_]\w*)\s*\(([^;{)]*)\)\s*'
+    r'([A-Za-z_][\w:<>,\s\*&]*)\s+~?([A-Za-z_]\w*)\s*\(([^;{]*)\)\s*'
     r'(?:const\s*)?(?:override\s*)?(?:=\s*0\s*)?;\s*(?://.*)?$')
 DECL_MEMBER_RE = re.compile(
     r'^\s*([A-Za-z_][\w:]*(?:<[^>]*>)?(?:\s*\*)*)\s+\*?([A-Za-z_]\w*)\s*(?:=\s*[^;]+)?;\s*(?://.*)?$')
 QOBJECT_RE = re.compile(r'Q_OBJECT')
+
+
+def _strip_comments(s):
+    """去掉行内 // 与 /* */ 注释（仅用于判断前向声明 / 类体起始，不改原行）。"""
+    s = re.sub(r'/\*.*?\*/', '', s)
+    return s.split('//', 1)[0].strip()
+
+
+def _is_forward_decl(stripped):
+    """前向声明：去掉注释后以 ; 结尾，且 ; 之前没有 { 。
+    `class A : public QObject { Q_OBJECT };` 是单行类定义，不是前向声明。"""
+    code = _strip_comments(stripped)
+    return code.endswith(';') and '{' not in code
+
+
+def _scan_class_tail(cur, tail):
+    """处理类体 `{` 之后同一行的内容（如 `{ Q_OBJECT };`）。返回该类是否在本行闭合。"""
+    if QOBJECT_RE.search(tail):
+        cur['qobject'] = True
+    body = tail
+    closed = '}' in body
+    if closed:
+        body = body.split('}', 1)[0]
+    # 同一行内的 signals:/slots: 声明：按 ; 切分，跟踪最近的访问标签
+    region = None
+    for part in body.split(';'):
+        part = part.strip()
+        if part.startswith('Q_OBJECT'):
+            part = part[len('Q_OBJECT'):].strip()
+        if not part:
+            continue
+        m = re.match(r'^(?:(public|protected|private)\s+)?(slots|signals)\s*:\s*(.*)$', part)
+        if not m:
+            m2 = re.match(r'^(public|protected|private)\s*:\s*(.*)$', part)
+            if m2:
+                region = 'plain:' + m2.group(1)
+                part = m2.group(2).strip()
+                if not part:
+                    continue
+            elif region is None:
+                continue
+        else:
+            region = m.group(2)
+            part = m.group(3).strip()
+            if not part:
+                continue
+        item = _parse_decl(part + ';', cur['line'] - 1, region)
+        if item:
+            _attach(cur, region, item)
+    return closed
 
 
 def parse_header(text, relpath):
@@ -173,7 +246,10 @@ def parse_header(text, relpath):
     depth = 0              # 类体相对深度（0=类直属层）
     class_open = False
 
+    skip_until = -1
     for i, raw in enumerate(lines):
+        if i <= skip_until:
+            continue
         line = raw.rstrip()
         stripped = line.strip()
         if not stripped or stripped.startswith('//') or stripped.startswith('/*') \
@@ -181,18 +257,30 @@ def parse_header(text, relpath):
             continue
 
         if cur is None:
+            if _is_forward_decl(stripped):
+                continue    # 跳过前向声明（如 class QCloseEvent; / class Foo : public QObject; // fwd）
             m = CLASS_RE.match(line)
             if m:
-                cur = {'name': m.group(1), 'bases': (m.group(2) or '').strip(),
+                bases = (m.group(2) or '').split('{', 1)[0].strip()
+                cur = {'name': m.group(1), 'bases': bases,
                        'line': i + 1, 'header': relpath, 'qobject': False,
                        'signals': [], 'slots': [], 'functions': [], 'members': []}
-                region, depth, class_open = None, 0, False
+                region, depth = None, 0
+                code = _strip_comments(stripped)
+                class_open = ('{' in code)
+                if class_open and _scan_class_tail(cur, code.split('{', 1)[1]):
+                    classes.append(cur)     # 单行类定义：`{ ... };` 同一行闭合
+                    cur, region, class_open = None, None, False
             continue
 
         if not class_open:
-            if '{' in stripped:
+            code = _strip_comments(stripped)
+            if '{' in code:
                 class_open = True
                 depth = 0          # 类体起始括号本身不算嵌套层
+                if _scan_class_tail(cur, code.split('{', 1)[1]):
+                    classes.append(cur)
+                    cur, region, class_open = None, None, False
             continue
         if QOBJECT_RE.search(stripped):
             cur['qobject'] = True
@@ -230,22 +318,22 @@ def parse_header(text, relpath):
             if '~' + cur['name'] in stripped and '(' in stripped:
                 depth += delta          # 析构声明/定义
                 continue
-            # 多行声明累积：括号未配平则吸收后续行（review CP3 修复）
+            # 多行声明累积：按括号深度配平（支持默认参数含函数调用如 quiet_NaN()），并跳过已吸收行防 depth 重复累加
             seg = stripped
             seg_delta = delta
             j = i
-            while '(' in seg and ')' not in seg and j + 1 < len(lines) and (j - i) < 8:
-                j += 1
-                nxt = lines[j].strip()
-                if not nxt or nxt.startswith(('//', '/*', '*', '#', 'public', 'private', 'protected', 'signals')):
+            while '(' in seg and seg.count('(') > seg.count(')') and j + 1 < len(lines) and (j - i) < 12:
+                nxt = lines[j + 1].strip()
+                if not nxt or nxt.startswith(('//', '/*', '*', '#')) or ACCESS_LABEL_RE.match(nxt):
                     break
+                j += 1
                 seg += ' ' + nxt
                 seg_delta += nxt.count('{') - nxt.count('}')
             item = _parse_decl(seg, i, region)
             if item:
                 _attach(cur, region, item)
             delta = seg_delta
-            i_is = j    # noqa: F841（主循环 i 由 for 控制，吸收行在下次迭代被跳过判定：无副作用，因它们已并入 seg）
+            skip_until = j
         depth += delta
     if cur is not None and class_open:
         classes.append(cur)
@@ -339,10 +427,10 @@ def _comment_above(lines, idx, max_up=6):
 
 # ---------------------------------------------------------------- connect 解析
 
-PMF_RE = re.compile(r'&([A-Za-z_]\w*)::([A-Za-z_~]\w*)')
-OVERLOAD_RE = re.compile(r'QOverload<[^>]*>::of\(\s*&([A-Za-z_]\w*)::([A-Za-z_~]\w*)')
+PMF_RE = re.compile(r'&(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)::([A-Za-z_~]\w*)')
+OVERLOAD_RE = re.compile(r'QOverload<[^>]*>::of\(\s*&(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)::([A-Za-z_~]\w*)')
 SIGNAL_MACRO_RE = re.compile(r'(?:SIGNAL|SLOT)\(\s*"([^"]+)"')
-UI_PTR_RE = re.compile(r'^ui\s*->\s*([A-Za-z_]\w*)$')
+UI_PTR_RE = re.compile(r'^(?:m_ui|ui_?|m_pUi)\s*->\s*([A-Za-z_]\w*)$')
 
 
 def is_lambda(arg):
@@ -495,7 +583,8 @@ def build(cpps, heads, check_only=False, include_untracked=False):
         for c in hclasses:
             all_classes[c['name']] = c
             class_members[c['name']] = {
-                m['name']: m['type'].replace('*', '').strip() for m in c['members']
+                m['name']: m['type'].replace('*', '').split('::')[-1].strip()
+                for m in c['members']
             }
             for s in c['signals'] + c['slots']:
                 if s['name'].startswith('on_'):
@@ -505,7 +594,12 @@ def build(cpps, heads, check_only=False, include_untracked=False):
 
     # ---- .ui：控件树（数据源 c）+ Designer 连接（数据源 d）
     pro = (CFG.pro if CFG and CFG.pro else '') or ''
-    forms = parse_pro_forms(pro) if pro and os.path.exists(pro) else []
+    if pro and os.path.exists(pro):
+        forms = parse_pro_forms(pro)
+    else:
+        forms = list_ui_files(tracked=tracked)
+        if forms:
+            print(f'[scan] CMake/无 .pro 自动发现 .ui 文件: {len(forms)}')
     ui_widget_names = {}    # 设计类名（Ui::X 对应宿主类近似） -> {objectName: desc}
     ui_widgets = []
     designer_edges = []
@@ -666,7 +760,7 @@ def main():
     if CFG.pro:
         print(f'[scan] repo={REPO} pro={os.path.relpath(CFG.pro, REPO) if CFG.pro.startswith(REPO) else CFG.pro}')
     else:
-        print(f'[scan] repo={REPO} pro=(未发现 .pro，跳过 ui 解析)')
+        print(f'[scan] repo={REPO} pro=(无 .pro，启用 CMake/源码树自动扫 .ui)')
 
     cpps, heads = list_root_sources(include_untracked=ns.include_untracked)
     data = build(cpps, heads, include_untracked=ns.include_untracked)

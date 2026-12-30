@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ['3.10', '3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Demo pipeline (scan)
+        run: python tools/scan_signal_graph.py --repo examples/demo-qt-app --include-untracked
+
+      - name: Demo pipeline (render)
+        run: python tools/render_wiki.py --repo examples/demo-qt-app --html all
+
+      - name: Demo pipeline (lint)
+        run: python tools/render_wiki.py --repo examples/demo-qt-app --lint
+
+      - name: Demo pipeline (verify-moc)
+        run: python tools/verify_moc.py --repo examples/demo-qt-app --build examples/demo-qt-app/build

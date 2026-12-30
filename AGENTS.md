@@ -85,4 +85,4 @@ examples/       demo 工程 + 合成 moc（验证用）
 - 多行函数声明 / 类内 inline 可能漏收
 - `#ifdef` 内 connect 仍会入图
 - 链式 sender（`a->b()`）不建边
-- 仅 `.pro` Widgets；无 CMake/QML
+- 仅 Qt Widgets（支持 CMake 与 `.pro`）；QML 未覆盖

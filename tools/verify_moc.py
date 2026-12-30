@@ -42,6 +42,13 @@ LITERAL_RE = re.compile(
     r'QT_MOC_LITERAL\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)\s*'
     r'(?:,\s*)?//\s*"([^"]*)"')
 
+# static const qt_meta_stringdata_ClassName_t qt_meta_stringdata_ClassName = { ... };
+STRINGDATA_BLOCK_RE = re.compile(
+    r'qt_meta_stringdata_(\w+)\s*=\s*\{(.*?)\n\};',
+    re.S)
+
+C_STR_LIT_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
 # static const uint qt_meta_data_ClassName[] = { ... };
 META_DATA_RE = re.compile(
     r'(?:static\s+)?(?:const\s+)?uint\s+qt_meta_data_(\w+)\s*\[\s*\]\s*=\s*\{',
@@ -50,8 +57,48 @@ META_DATA_RE = re.compile(
 UINT_TOKEN_RE = re.compile(r'0x[0-9a-fA-F]+|\d+')
 
 
+def _decode_c_string_blob(section):
+    """把 qt_meta_stringdata 尾部的拼接 C 字符串字面量还原为原始字符序列（保留 \\0 分隔）。"""
+    # 去掉 // 注释，避免误采注释里的引号串
+    no_cmt = re.sub(r'//[^\n]*', '', section)
+    parts = []
+    for m in C_STR_LIT_RE.finditer(no_cmt):
+        s = m.group(1)
+        s = s.replace('\\0', '\x00').replace('\\n', '\n').replace('\\t', '\t')
+        s = s.replace('\\"', '"').replace('\\\\', '\\')
+        parts.append(s)
+    return ''.join(parts)
+
+
+def parse_string_pools_by_class(text):
+    """按类解析 string pool：优先从 stringdata 字节偏移取完整名（防 >31 字符注释截断），
+    并按类名隔离（防单文件多 Q_OBJECT 类相互覆盖 index）。"""
+    pools = {}
+    for bm in STRINGDATA_BLOCK_RE.finditer(text):
+        cls = bm.group(1)
+        body = bm.group(2)
+        # Qt5 结构：{ { QT_MOC_LITERAL... }, "str0\0str1\0" }
+        split_idx = body.find('},')
+        lit_part = body[:split_idx] if split_idx >= 0 else body
+        str_part = body[split_idx + 2:] if split_idx >= 0 else ''
+        blob = _decode_c_string_blob(str_part)
+        # QT_MOC_LITERAL(idx, offset, len) 的 offset 相对 blob 起始（含前导 NUL/结构偏置，
+        # 按 \0 切分恰好与 idx 一一对应）
+        blob_items = blob.split('\x00') if blob else []
+        pool = {}
+        for m in LITERAL_RE.finditer(lit_part):
+            idx = int(m.group(1))
+            cmt_name = m.group(4)
+            if idx < len(blob_items) and (cmt_name.endswith('...') or blob_items[idx]):
+                pool[idx] = blob_items[idx]
+            else:
+                pool[idx] = cmt_name
+        pools[cls] = pool
+    return pools
+
+
 def parse_string_pool(text):
-    """index → 字符串（来自 QT_MOC_LITERAL 注释）。"""
+    """兼容旧接口：单文件汇总池。"""
     pool = {}
     for m in LITERAL_RE.finditer(text):
         pool[int(m.group(1))] = m.group(4)
@@ -151,7 +198,8 @@ def load_moc_index(build_dir):
     files = find_moc_files(build_dir)
     for fp in files:
         text = read_text(fp)
-        pool = parse_string_pool(text)
+        pools_by_class = parse_string_pools_by_class(text)
+        fallback_pool = parse_string_pool(text)
         arrays = extract_meta_data_arrays(text)
         if not arrays:
             # 文件名回退：moc_Foo.cpp
@@ -163,13 +211,22 @@ def load_moc_index(build_dir):
         for cls, nums in arrays:
             if not nums:
                 continue
+            pool = pools_by_class.get(cls) or fallback_pool
             parsed = parse_methods_from_meta(cls, nums, pool)
+            # 只按 moc 符号名登记（namespace 编码为 ns__Class，如 md__MainWindow）；
+            # 裸类名在查找时再解析，且仅在唯一对应一个 moc 类时才作为别名，
+            # 避免 a::View 与 b::View 被合并成一个 View。
             if cls not in by_class:
-                by_class[cls] = parsed
-                by_class[cls]['moc_files'] = [fp]
+                by_class[cls] = {
+                    'class': cls,
+                    'signals': list(parsed['signals']),
+                    'slots': list(parsed['slots']),
+                    'methods': list(parsed['methods']),
+                    'moc_files': [fp],
+                }
             else:
-                by_class[cls]['moc_files'].append(fp)
-                # 并集（按 name）
+                if fp not in by_class[cls]['moc_files']:
+                    by_class[cls]['moc_files'].append(fp)
                 have_s = {x['name'] for x in by_class[cls]['signals']}
                 have_l = {x['name'] for x in by_class[cls]['slots']}
                 for s in parsed['signals']:
@@ -179,6 +236,19 @@ def load_moc_index(build_dir):
                     if s['name'] not in have_l:
                         by_class[cls]['slots'].append(s)
     return by_class, files
+
+
+def moc_candidates(by_class, cls):
+    """图谱类名 → 对应的 moc 符号名列表。
+
+    - 符号名完全一致时直接命中；
+    - 否则按裸类名匹配 namespace 编码符号（ns__Class）：唯一命中才作为别名；
+    - 多个 namespace 下同名类（a__View / b__View）时返回全部候选，由调用方逐个比对，
+      绝不把它们的信号/槽合并。
+    """
+    if cls in by_class:
+        return [cls]
+    return sorted(k for k in by_class if '__' in k and k.split('__')[-1] == cls)
 
 
 def _norm_names(decls):
@@ -222,6 +292,19 @@ def compare_class(cls, scanned_signals, scanned_slots, moc_entry):
     return issues
 
 
+def _moc_matches_any_graph_class(by_class, details, qobject, classes):
+    """moc 解析结果是否能对上图谱里的任意类。
+
+    `--class` 过滤到没有对应 moc 的类（未构建的 TU / 非 Q_OBJECT）时 checked 也为 0，
+    但只要 moc 本身可解析且能对上图谱中的某个类，就不应报 moc_zero_matched；
+    反之 moc 文件存在却解析不出任何能对上的类（如 Qt6 moc 的 mangled 符号名）仍要报。
+    """
+    if not classes:
+        return False
+    names = set(details.keys()) | set(qobject)
+    return any(moc_candidates(by_class, n) for n in names)
+
+
 def verify_against_graph(graph, build_dir, classes=None):
     """
     graph: signal_graph.json dict
@@ -247,13 +330,35 @@ def verify_against_graph(graph, build_dir, classes=None):
     issues = []
     checked = 0
     for cls in sorted(target):
-        if cls not in by_class:
+        cands = moc_candidates(by_class, cls)
+        if not cands:
             # 有源码类但 build 里无对应 moc：可能未构建该 TU，跳过不报警
             continue
         checked += 1
         det = details.get(cls) or {}
-        issues.extend(compare_class(
-            cls, det.get('signals'), det.get('slots'), by_class[cls]))
+        if len(cands) == 1:
+            issues.extend(compare_class(
+                cls, det.get('signals'), det.get('slots'), by_class[cands[0]]))
+            continue
+        # 跨 namespace 同名类：图谱只记裸类名，无法区分是哪一个；
+        # 只要与任一候选完全一致即视为对上，否则报告歧义而不合并候选。
+        per_cand = [
+            compare_class(cls, det.get('signals'), det.get('slots'), by_class[k])
+            for k in cands
+        ]
+        if not any(not diff for diff in per_cand):
+            issues.append({
+                'kind': 'moc_ambiguous_class', 'class': cls, 'name': '*',
+                'detail': 'moc 中有多个同名类（' + ', '.join(cands)
+                          + '），扫描清单与其中任何一个都不一致',
+            })
+
+    if files and checked == 0 and not _moc_matches_any_graph_class(
+            by_class, details, qobject, classes):
+        issues.append({
+            'kind': 'moc_zero_matched', 'class': '*', 'name': '*',
+            'detail': f'发现 {len(files)} 个 moc 文件但 0 个类命中（检查命名空间/Q_OBJECT 解析，防假绿灯）',
+        })
 
     return {
         'ok': len(issues) == 0,
